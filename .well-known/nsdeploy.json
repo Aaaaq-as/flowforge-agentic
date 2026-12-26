@@ -1,0 +1,18 @@
+{
+  "protocol": "nsdeploy-link/v1",
+  "exports": [
+    {
+      "network": "flowforge_studio",
+      "front_man": "flowforge_architect",
+      "aliases": [
+        "flowforge_studio",
+        "flowforge_architect"
+      ],
+      "url": "flowforge_studio"
+    }
+  ],
+  "imports": [],
+  "link_updates": {
+    "mode": "browser-local"
+  }
+}

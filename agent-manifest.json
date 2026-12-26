@@ -1,0 +1,89 @@
+{
+  "brand": "FlowForge · AI Proposes, FlowForge Verifies",
+  "networks": [
+    {
+      "name": "flowforge_studio",
+      "front_man": "flowforge_architect",
+      "hocon": "./flowforge_studio.network.json",
+      "description": "Review AI-proposed system architecture changes in the browser: verify path-aware reliability rules and critical business-path survival, veto broken drafts, apply visitor-confirmed fixes with locally generated SHA-256 digests, and audit anonymous topologies via cross-origin bridge.",
+      "tags": [
+        "agentified-website",
+        "architecture",
+        "verification",
+        "developer-tools"
+      ],
+      "sample_queries": [
+        "Audit the current architecture, list every critical rule violation, and check whether all business paths survive.",
+        "Run the flawed async queue demo to show how the auditor vetoes a broken business path, then apply the verified resilience patch.",
+        "Load the AI RAG Platform preset and insert a Rate Limiter node directly onto the api_gw -> rag_orch edge.",
+        "Export the current architecture diagram as Mermaid flowchart code."
+      ]
+    }
+  ],
+  "llm_router": {
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "mock": false,
+    "byok_router": "https://generativelanguage.googleapis.com/v1beta/openai"
+  },
+  "allowed_peers": [],
+  "peer_policy": {
+    "mode": "closed",
+    "deny_origins": [],
+    "note": "Runs locally in the visitor's browser without contacting external peers; exposes 3 read-only template and anonymous-topology audit actions via its CORS action bridge."
+  },
+  "agent_mcp": {
+    "protocol": "nsdeploy-agent-mcp/v1",
+    "network": "flowforge_studio",
+    "front_man": "flowforge_architect",
+    "available": false,
+    "reason": "Static GitHub Pages deployment; external agentic websites call FlowForge via the CORS browser Action Bridge."
+  },
+  "theme": {
+    "primary": "#0ea5e9"
+  },
+  "linking": {
+    "protocol": "nsdeploy-link/v1",
+    "exports": [
+      {
+        "network": "flowforge_studio",
+        "front_man": "flowforge_architect",
+        "aliases": [
+          "flowforge_studio",
+          "flowforge_architect"
+        ],
+        "url": "flowforge_studio"
+      }
+    ],
+    "imports": [],
+    "link_updates": {
+      "mode": "browser-local"
+    }
+  },
+  "deployment": {
+    "mode": "static",
+    "self_contained_runtime": true,
+    "browser_mock": false,
+    "direct_byok": true,
+    "direct_mcp_requires_cors": true,
+    "public_mcp_facade": false
+  },
+  "actions": {
+    "version": 1,
+    "module": "./site-actions.js",
+    "bridge": "./bridge/action-bridge.html",
+    "agentTools": [
+      "get_architecture_state",
+      "list_presets",
+      "load_preset",
+      "add_node",
+      "connect_nodes",
+      "disconnect_nodes",
+      "insert_node_on_edge",
+      "remove_node",
+      "audit_architecture",
+      "stage_flawed_async_demo",
+      "apply_resilience_patch",
+      "export_mermaid"
+    ]
+  }
+}

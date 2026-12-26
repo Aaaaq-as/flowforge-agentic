@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="FlowForge — Open Agentic Web system architecture canvas with deterministic verification."
+    />
+    <title>FlowForge</title>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml" />
+    <link rel="agent-manifest" href="agent-manifest.json" />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="js/app.js"></script>
+    <script type="module" src="site.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark">FF</span>
+        <h1 class="brand-title">FlowForge</h1>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-lang-toggle" type="button" class="btn btn-lang" title="EN / 中文">中文</button>
+        <div class="score-strip" aria-live="polite">
+          <div class="score-metric">
+            <span class="metric-label" data-i18n="healthLabel">SCORE</span>
+            <span id="health-score-value" class="metric-value">--</span>
+          </div>
+          <span id="health-grade-badge" class="grade-pill" data-grade="D">--</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="page-stack">
+      <div id="pipeline-strip" class="pipeline-strip" data-state="idle">
+        <span class="pipe-step step-1" data-i18n="pipe1">01 ARCHITECT</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-step step-2" data-i18n="pipe2">02 BUILDER</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-step step-3" data-i18n="pipe3">03 AUDITOR</span>
+        <span class="pipe-arrow">→</span>
+        <span class="pipe-step step-4" data-i18n="pipe4">04 DECISION</span>
+      </div>
+
+      <section class="hero-grid" aria-label="Architecture canvas and verification">
+        <div class="studio-pane">
+          <div class="toolbar">
+            <select id="preset-select" class="preset-select" aria-label="Architecture preset"></select>
+            <button id="btn-demo-veto" type="button" class="btn btn-veto" data-i18n="btnDemoVeto">Demo Veto</button>
+            <button id="btn-patch" type="button" class="btn btn-primary" data-i18n="btnAutoFix">Auto-Fix</button>
+            <button id="btn-audit" type="button" class="btn" data-i18n="btnAudit">Audit</button>
+            <button id="btn-auto-layout" type="button" class="btn" data-i18n="btnLayout">Layout</button>
+            <button id="btn-undo" type="button" class="btn" data-i18n="btnUndo">Undo</button>
+            <div class="zoom-group">
+              <button id="btn-zoom-out" type="button" class="btn btn-mini" title="Zoom out">-</button>
+              <button id="btn-zoom-fit" type="button" class="btn btn-mini" title="Reset">1:1</button>
+              <button id="btn-zoom-in" type="button" class="btn btn-mini" title="Zoom in">+</button>
+            </div>
+            <button id="btn-export-svg" type="button" class="btn" data-i18n="btnSvg">SVG</button>
+            <button id="btn-copy-mermaid" type="button" class="btn" data-i18n="btnMermaid">Mermaid</button>
+          </div>
+
+          <div class="meta-bar">
+            <span id="graph-stats-line"></span>
+            <span id="canvas-status-line" class="status-hint" hidden></span>
+          </div>
+
+          <div id="proposal-veto-box" class="proposal-box" hidden>
+            <div id="proposal-veto-text"></div>
+            <button id="btn-clear-proposal" type="button" class="btn" data-i18n="dismissPreview">Dismiss</button>
+          </div>
+
+          <div id="receipt-wrap" class="receipt-wrap" hidden>
+            <span id="receipt-banner" class="receipt-text"></span>
+            <button id="btn-reverify-receipt" type="button" class="btn" data-i18n="reverifyDigest">Re-verify</button>
+          </div>
+
+          <div class="canvas-shell">
+            <svg
+              id="arch-canvas"
+              viewBox="0 0 1020 560"
+              role="img"
+              aria-label="Interactive system architecture diagram"
+            ></svg>
+          </div>
+
+          <div id="inspector-row" class="inspector-row" hidden>
+            <div id="node-inspector" class="inspector-bar"></div>
+            <button id="btn-insert-on-edge" type="button" class="btn" data-i18n="insertOnEdgeBtn" hidden>Insert Node</button>
+            <button id="btn-delete-selected" type="button" class="btn" data-i18n="deleteSelected" hidden>Delete</button>
+          </div>
+
+          <div class="manual-editors">
+            <form id="quick-add-form" class="editor-bar">
+              <span class="quick-label" data-i18n="quickAddNode">Node</span>
+              <input id="new-node-id" type="text" placeholder="id" required />
+              <input id="new-node-label" type="text" placeholder="label" required />
+              <select id="new-node-type" aria-label="Node type">
+                <option value="gateway">Gateway</option>
+                <option value="auth">Auth</option>
+                <option value="service" selected>Service</option>
+                <option value="ai">AI</option>
+                <option value="cache">Cache</option>
+                <option value="queue">Queue</option>
+                <option value="database">Database</option>
+                <option value="client">Client</option>
+              </select>
+              <input id="new-node-replicas" type="number" min="1" max="16" value="2" title="Replicas" />
+              <button type="submit" class="btn btn-primary" data-i18n="btnAdd">Add</button>
+            </form>
+
+            <form id="quick-edge-form" class="editor-bar">
+              <span class="quick-label" data-i18n="quickEdge">Edge</span>
+              <select id="edge-from-select" aria-label="Edge source node"></select>
+              <span class="arrow-sep">→</span>
+              <select id="edge-to-select" aria-label="Edge target node"></select>
+              <select id="edge-kind-select" aria-label="Edge kind">
+                <option value="sync">sync</option>
+                <option value="async_pub">async_pub</option>
+                <option value="async_sub">async_sub</option>
+                <option value="db_read">db_read</option>
+                <option value="db_write">db_write</option>
+                <option value="auth_check">auth_check</option>
+              </select>
+              <select id="edge-op-select" aria-label="Edge operation">
+                <option value="">op: (none)</option>
+                <option value="order_write">op: order_write</option>
+                <option value="inventory_result">op: inventory_result</option>
+                <option value="catalog_read">op: catalog_read</option>
+                <option value="vector_retrieve">op: vector_retrieve</option>
+                <option value="doc_embed">op: doc_embed</option>
+                <option value="ledger_settle">op: ledger_settle</option>
+              </select>
+              <input id="edge-label-input" type="text" placeholder="label" />
+              <button type="submit" class="btn btn-primary" data-i18n="btnConnect">Connect</button>
+              <button id="btn-disconnect-edge" type="button" class="btn" data-i18n="btnDisconnect">Cut</button>
+            </form>
+          </div>
+        </div>
+
+        <aside class="audit-pane" aria-label="Verification results">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h2 data-i18n="bpTitle">Business Paths</h2>
+            </div>
+            <ul id="business-paths-list" class="bp-list"></ul>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-head">
+              <h2 data-i18n="auditTitle">Audit</h2>
+            </div>
+            <ul id="audit-findings-list" class="findings-list"></ul>
+          </div>
+        </aside>
+      </section>
+
+      <section class="agent-lower-grid" aria-label="Multi-agent runtime and export">
+        <div class="agent-pane">
+          <div class="agent-pane-head">
+            <h2 data-i18n="agentTitle">Agents</h2>
+            <div class="agent-pills">
+              <span>Architect</span>
+              <span>Builder</span>
+              <span>Auditor</span>
+            </div>
+          </div>
+          <div id="agent-app" class="agent-mount"></div>
+        </div>
+
+        <aside class="side-meta-pane">
+          <div class="panel-card">
+            <div class="panel-head">
+              <h2 data-i18n="boundaryTitle">Data Scope</h2>
+            </div>
+            <div class="boundary-grid">
+              <div class="boundary-row">
+                <strong data-i18n="bLocalTitle">Local</strong>
+                <p data-i18n="bLocalDesc">Audit, path checks, undo, SHA-256</p>
+              </div>
+              <div class="boundary-row">
+                <strong data-i18n="bModelTitle">BYOK Model</strong>
+                <p data-i18n="bModelDesc">Only when chatting with your own key</p>
+              </div>
+              <div class="boundary-row">
+                <strong data-i18n="bBridgeTitle">Peer Bridge</strong>
+                <p data-i18n="bBridgeDesc">Read-only presets &amp; anonymous graphs</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-head">
+              <h2 data-i18n="mermaidTitle">Mermaid</h2>
+            </div>
+            <textarea id="mermaid-output" class="mermaid-box" readonly spellcheck="false"></textarea>
+          </div>
+        </aside>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <span>FlowForge</span>
+      <span>
+        <a href="agent-manifest.json">manifest</a> ·
+        <a href="flowforge_studio.network.json">network</a> ·
+        <a href="bridge/agent-manifest.json">bridge</a>
+      </span>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "networks": [
+    {
+      "name": "flowforge_studio",
+      "front_man": "flowforge_architect"
+    }
+  ],
+  "actions": {
+    "version": 1,
+    "module": "./bridge-actions.js",
+    "agentTools": [
+      "get_architecture_state",
+      "audit_architecture",
+      "export_mermaid"
+    ]
+  }
+}
