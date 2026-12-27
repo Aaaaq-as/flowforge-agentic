@@ -843,11 +843,194 @@ body {
   }
 }
 
+/* 首屏同图同分业务挑战卡片 */
+.challenge-card {
+  background: var(--sheet);
+  border: 1.5px solid var(--ink);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.challenge-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.challenge-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.challenge-kicker {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--redline);
+}
+
+.challenge-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.challenge-head-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.challenge-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.challenge-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.challenge-opt {
+  text-align: left;
+  padding: 9px 12px;
+  background: var(--sheet-muted);
+  border: 1.5px solid var(--line);
+  border-radius: 3px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: inherit;
+  color: var(--ink);
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.challenge-opt:hover {
+  border-color: var(--ink);
+  background: var(--sheet);
+}
+
+.challenge-opt[data-selected="true"] {
+  border-color: var(--ink);
+  background: var(--sheet);
+  box-shadow: inset 3px 0 0 var(--ink);
+}
+
+.challenge-opt[data-outcome="pass"] {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.challenge-opt[data-outcome="fail"] {
+  border-color: var(--redline);
+  background: var(--redline-soft);
+}
+
+.challenge-opt-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+}
+
+.challenge-meta {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.challenge-edge-diff {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+}
+
+.diff-pill {
+  padding: 2px 7px;
+  border-radius: 2px;
+  border: 1px solid var(--ink);
+  background: var(--sheet);
+  font-weight: 700;
+}
+
+.challenge-result {
+  padding: 9px 12px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.challenge-verdict {
+  font-size: 0.84rem;
+  color: var(--ink-2);
+}
+
+.challenge-states {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+
+.state-chip {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  background: var(--sheet-muted);
+  border-radius: 2px;
+}
+
+.state-chip.ok {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.state-chip.bad {
+  border-color: var(--redline);
+  background: var(--redline-soft);
+  color: var(--redline);
+}
+
+.challenge-load-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.receipt-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 780px) {
+  .challenge-options {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* 确保原生 [hidden] 永远覆盖 display:flex，彻底消除撤销后回执/否决条残留 */
 [hidden],
 #proposal-veto-box[hidden],
 #receipt-wrap[hidden],
 #inspector-row[hidden],
-#canvas-status-line[hidden] {
+#canvas-status-line[hidden],
+#challenge-body[hidden],
+#challenge-result[hidden] {
   display: none !important;
 }

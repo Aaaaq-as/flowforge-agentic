@@ -44,6 +44,56 @@
         <span class="pipe-step step-4" data-i18n="pipe4">04 DECISION</span>
       </div>
 
+      <section id="challenge-card" class="challenge-card" aria-label="Interactive order-write verification challenge">
+        <div class="challenge-head">
+          <div class="challenge-title-wrap">
+            <span class="challenge-kicker" data-i18n="challengeKicker">NO-KEY CHALLENGE · LIVE ENGINE</span>
+            <h2 class="challenge-title" data-i18n="challengeTitle">
+              Same connections. Same score. Which diagram still writes the order?
+            </h2>
+          </div>
+          <div class="challenge-head-actions">
+            <button id="btn-challenge-reset" type="button" class="btn btn-mini" data-i18n="challengeReset">Reset Default</button>
+            <button id="btn-challenge-toggle" type="button" class="btn btn-mini" data-i18n="challengeHide">Hide</button>
+          </div>
+        </div>
+
+        <div id="challenge-body" class="challenge-body">
+          <div class="challenge-options">
+            <button id="btn-challenge-a" type="button" class="challenge-opt" data-choice="A">
+              <div class="challenge-opt-head">
+                <strong>Diagram A</strong>
+                <span id="challenge-meta-a" class="challenge-meta"></span>
+              </div>
+              <div class="challenge-edge-diff">
+                <code>order_svc → primary_db</code>
+                <span class="diff-pill diff-op">db_write · op: inventory_result</span>
+              </div>
+            </button>
+
+            <button id="btn-challenge-b" type="button" class="challenge-opt" data-choice="B">
+              <div class="challenge-opt-head">
+                <strong>Diagram B</strong>
+                <span id="challenge-meta-b" class="challenge-meta"></span>
+              </div>
+              <div class="challenge-edge-diff">
+                <code>order_svc → primary_db</code>
+                <span class="diff-pill diff-op">db_write · op: order_write</span>
+              </div>
+            </button>
+          </div>
+
+          <div id="challenge-result" class="challenge-result" hidden>
+            <div id="challenge-verdict-line" class="challenge-verdict"></div>
+            <div id="challenge-states" class="challenge-states"></div>
+            <div class="challenge-load-actions">
+              <button id="btn-load-challenge-a" type="button" class="btn btn-mini" data-i18n="challengeLoadA">Load A on Canvas</button>
+              <button id="btn-load-challenge-b" type="button" class="btn btn-mini btn-primary" data-i18n="challengeLoadB">Load B on Canvas</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="hero-grid" aria-label="Architecture canvas and verification">
         <div class="studio-pane">
           <div class="toolbar">
@@ -74,7 +124,11 @@
 
           <div id="receipt-wrap" class="receipt-wrap" hidden>
             <span id="receipt-banner" class="receipt-text"></span>
-            <button id="btn-reverify-receipt" type="button" class="btn" data-i18n="reverifyDigest">Re-verify</button>
+            <div class="receipt-actions">
+              <button id="btn-reverify-receipt" type="button" class="btn" data-i18n="reverifyDigest">Re-verify</button>
+              <button id="btn-export-receipt" type="button" class="btn" data-i18n="exportReceipt">Export JSON</button>
+              <button id="btn-verify-receipt-json" type="button" class="btn" data-i18n="verifyReceiptJson">Verify JSON</button>
+            </div>
           </div>
 
           <div class="canvas-shell">

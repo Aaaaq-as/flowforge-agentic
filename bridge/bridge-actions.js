@@ -5,16 +5,36 @@
  * - 匿名图审计最小化返回，不回显调用方自由文本标签或路径名。
  */
 
-import { auditArchitecture, computeAuditReceipt, exportMermaid } from "../js/audit-engine.js";
+import {
+  auditArchitecture,
+  computeAuditReceipt,
+  computeVerificationLevel,
+  exportMermaid,
+  resolveAllowAsync,
+} from "../js/audit-engine.js";
 import { clonePreset, EDGE_KINDS, NODE_TYPES, PRESETS } from "../js/presets.js";
 
 const VALID_KINDS = new Set(Object.keys(EDGE_KINDS));
+const OP_PATTERN = /^[a-zA-Z0-9_-]{1,40}$/;
 
 function normalizeId(raw) {
   return String(raw || "")
     .trim()
     .replace(/[^a-zA-Z0-9_-]/g, "_")
     .slice(0, 40);
+}
+
+function validateOpId(raw, field) {
+  if (raw === undefined || raw === null || raw === "") return { ok: true, value: undefined };
+  const val = String(raw).trim();
+  if (!OP_PATTERN.test(val)) {
+    return {
+      ok: false,
+      field,
+      reason: `Invalid operation ID "${raw}": must match /^[a-zA-Z0-9_-]{1,40}$/.`,
+    };
+  }
+  return { ok: true, value: val };
 }
 
 function validateAndBuildAnonymousGraph(args) {
@@ -93,7 +113,9 @@ function validateAndBuildAnonymousGraph(args) {
     if (!VALID_KINDS.has(kind)) {
       return { ok: false, field: `edges[${i}].kind`, reason: `Unknown edge kind "${kind}".` };
     }
-    safeEdges.push({ id: `be_${i}`, from, to, kind, label: "" });
+    const opRes = validateOpId(raw?.op, `edges[${i}].op`);
+    if (!opRes.ok) return opRes;
+    safeEdges.push({ id: `be_${i}`, from, to, kind, ...(opRes.value ? { op: opRes.value } : {}), label: "" });
   }
 
   const safePaths = [];
@@ -113,20 +135,99 @@ function validateAndBuildAnonymousGraph(args) {
           reason: `businessPaths[${i}] references an undeclared node id.`,
         };
       }
+      if (bp?.requiredOperation !== undefined && bp?.requiredEventOp !== undefined) {
+        return {
+          ok: false,
+          field: `businessPaths[${i}]`,
+          reason: `businessPaths[${i}] cannot mix requiredOperation and requiredEventOp.`,
+        };
+      }
+
+      let requiredOperation;
+      if (bp?.requiredOperation !== undefined) {
+        const req = bp.requiredOperation;
+        if (!req || typeof req !== "object") {
+          return { ok: false, field: `businessPaths[${i}].requiredOperation`, reason: "requiredOperation must be an object." };
+        }
+        const actor = normalizeId(req.actor);
+        const target = normalizeId(req.target);
+        if (!seenIds.has(actor) || !seenIds.has(target)) {
+          return {
+            ok: false,
+            field: `businessPaths[${i}].requiredOperation`,
+            reason: `requiredOperation actor "${req.actor}" or target "${req.target}" is not declared in nodes.`,
+          };
+        }
+        const opRes = validateOpId(req.op, `businessPaths[${i}].requiredOperation.op`);
+        if (!opRes.ok || !opRes.value) {
+          return {
+            ok: false,
+            field: `businessPaths[${i}].requiredOperation.op`,
+            reason: opRes.ok ? "requiredOperation.op is required for operation-level verification." : opRes.reason,
+          };
+        }
+        if (req.kind !== undefined && !VALID_KINDS.has(req.kind)) {
+          return {
+            ok: false,
+            field: `businessPaths[${i}].requiredOperation.kind`,
+            reason: `Unknown edge kind "${req.kind}" in requiredOperation.`,
+          };
+        }
+        const effectiveKind = req.kind || (req.allowCacheHop ? "db_read" : undefined);
+        if (req.allowCacheHop && effectiveKind !== "db_read") {
+          return {
+            ok: false,
+            field: `businessPaths[${i}].requiredOperation.allowCacheHop`,
+            reason: `allowCacheHop=true is only valid for db_read operations, not kind="${effectiveKind}".`,
+          };
+        }
+        requiredOperation = {
+          actor,
+          target,
+          op: opRes.value,
+          ...(req.kind ? { kind: req.kind } : {}),
+          ...(req.allowCacheHop ? { allowCacheHop: true } : {}),
+        };
+      }
+
+      let requiredEventOp;
+      if (bp?.requiredEventOp !== undefined) {
+        const evRes = validateOpId(bp.requiredEventOp, `businessPaths[${i}].requiredEventOp`);
+        if (!evRes.ok || !evRes.value) {
+          return {
+            ok: false,
+            field: `businessPaths[${i}].requiredEventOp`,
+            reason: evRes.ok ? "requiredEventOp must be a non-empty operation ID." : evRes.reason,
+          };
+        }
+        requiredEventOp = evRes.value;
+      }
+
+      // 统一使用引擎的 resolveAllowAsync 策略：事件路径缺省 true，普通与操作路径缺省 false
+      const resolvedAllowAsync = resolveAllowAsync({
+        allowAsync: bp.allowAsync,
+        requiredEventOp,
+      });
+
       safePaths.push({
         id: `bp_${i + 1}`,
         name: `bp_${i + 1}`,
         from,
         via,
         to,
-        allowAsync: Boolean(bp.allowAsync),
+        allowAsync: resolvedAllowAsync,
+        ...(requiredOperation ? { requiredOperation } : {}),
+        ...(requiredEventOp ? { requiredEventOp } : {}),
       });
     }
   }
 
+  const verificationLevel = computeVerificationLevel(safePaths);
+
   return {
     ok: true,
     mode: "anonymous",
+    verificationLevel,
     source: "anonymous_caller_graph",
     graph: {
       presetId: "anonymous",
@@ -202,6 +303,7 @@ export function registerActions(actions) {
               from: { type: "string" },
               to: { type: "string" },
               kind: { type: "string", enum: Object.keys(EDGE_KINDS) },
+              op: { type: "string", minLength: 1, maxLength: 40 },
             },
           },
         },
@@ -216,7 +318,21 @@ export function registerActions(actions) {
               via: { type: "string" },
               to: { type: "string" },
               allowAsync: { type: "boolean" },
+              requiredOperation: {
+                type: "object",
+                required: ["actor", "target", "op"],
+                properties: {
+                  actor: { type: "string" },
+                  target: { type: "string" },
+                  op: { type: "string", minLength: 1, maxLength: 40 },
+                  kind: { type: "string", enum: Object.keys(EDGE_KINDS) },
+                  allowCacheHop: { type: "boolean" },
+                },
+                additionalProperties: false,
+              },
+              requiredEventOp: { type: "string", minLength: 1, maxLength: 40 },
             },
+            additionalProperties: false,
           },
         },
       },
@@ -235,6 +351,7 @@ export function registerActions(actions) {
         return {
           ok: true,
           source: parsed.source,
+          verificationLevel: parsed.verificationLevel,
           rulesVersion: audit.rulesVersion,
           score: audit.score,
           grade: audit.grade,
@@ -247,6 +364,13 @@ export function registerActions(actions) {
             businessPathsPassed: audit.businessPaths.passed,
             businessPathsTotal: audit.businessPaths.total,
           },
+          businessPathResults: audit.businessPaths.results.map((r) => ({
+            id: r.id,
+            survived: r.survived,
+            mode: r.requiredOperation ? "operation_semantic" : r.requiredEventOp ? "event_semantic" : "topology_only",
+            path: r.path,
+            reason: r.reason,
+          })),
           findings: audit.findings.map((f) => ({
             ruleId: f.ruleId,
             severity: f.severity,
@@ -255,7 +379,8 @@ export function registerActions(actions) {
           receipt,
         };
       }
-      return { ok: true, source: parsed.source, audit, receipt };
+      const presetVerificationLevel = computeVerificationLevel(parsed.graph.businessPaths);
+      return { ok: true, source: parsed.source, verificationLevel: presetVerificationLevel, audit, receipt };
     },
   });
 

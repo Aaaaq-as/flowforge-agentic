@@ -15,6 +15,7 @@ import {
   computeAuditReceipt,
   evaluateProposal,
   exportMermaid,
+  verifyExportedReceipt,
 } from "./audit-engine.js";
 import { ArchitectureCanvas } from "./canvas.js";
 import { getSavedLang, I18N, setSavedLang } from "./i18n.js";
@@ -38,6 +39,8 @@ class FlowForgePage {
     this.selectedEdge = null;
     this.lang = getSavedLang();
     this.pipelineState = "idle";
+    this.challengeChoice = null;
+    this.challengeCollapsed = false;
   }
 
   t(key) {
@@ -53,6 +56,7 @@ class FlowForgePage {
     });
     const langBtn = document.getElementById("btn-lang-toggle");
     if (langBtn) langBtn.textContent = this.t("langToggle");
+    this.renderChallenge();
     this.renderInspector();
   }
 
@@ -72,8 +76,12 @@ class FlowForgePage {
         if (edge) {
           const fromSel = document.getElementById("edge-from-select");
           const toSel = document.getElementById("edge-to-select");
+          const kindSel = document.getElementById("edge-kind-select");
+          const opSel = document.getElementById("edge-op-select");
           if (fromSel) fromSel.value = edge.from;
           if (toSel) toSel.value = edge.to;
+          if (kindSel && EDGE_KINDS[edge.kind]) kindSel.value = edge.kind;
+          if (opSel) opSel.value = edge.op || "";
         }
         this.renderInspector();
       },
@@ -129,11 +137,48 @@ class FlowForgePage {
     });
 
     document.getElementById("btn-audit")?.addEventListener("click", async () => {
-      await this.runAuditWithReceipt();
+      if (this.pendingProposal) {
+        this._setBanner("Dismiss proposal preview before auditing the committed canvas.");
+        return;
+      }
+      await this.runAuditWithReceipt({ action: "manual_audit", actor: "visitor", decision: "none" });
     });
 
     document.getElementById("btn-demo-veto")?.addEventListener("click", () => {
-      this.stageFlawedAsyncDemo();
+      const res = this.stageFlawedAsyncDemo();
+      if (!res.ok && res.suggestPreset && typeof window !== "undefined") {
+        const go = window.confirm(
+          `${res.reason}\n\nSwitch to Fragile E-Commerce now to preview the broken-consumer VETO?`
+        );
+        if (go) {
+          this.loadPreset(res.suggestPreset);
+          this.stageFlawedAsyncDemo();
+        }
+      }
+    });
+
+    document.getElementById("btn-challenge-a")?.addEventListener("click", () => {
+      this.challengeChoice = "A";
+      this.renderChallenge();
+    });
+    document.getElementById("btn-challenge-b")?.addEventListener("click", () => {
+      this.challengeChoice = "B";
+      this.renderChallenge();
+    });
+    document.getElementById("btn-load-challenge-a")?.addEventListener("click", () => {
+      this.loadChallengeVariant("A");
+    });
+    document.getElementById("btn-load-challenge-b")?.addEventListener("click", () => {
+      this.loadChallengeVariant("B");
+    });
+    document.getElementById("btn-challenge-reset")?.addEventListener("click", () => {
+      this.challengeChoice = null;
+      this.loadPreset("fragile-shop");
+      this.renderChallenge();
+    });
+    document.getElementById("btn-challenge-toggle")?.addEventListener("click", () => {
+      this.challengeCollapsed = !this.challengeCollapsed;
+      this.renderChallenge();
     });
 
     document.getElementById("btn-patch")?.addEventListener("click", async () => {
@@ -175,6 +220,51 @@ class FlowForgePage {
         return;
       }
       await this.reverifyReceipt();
+    });
+
+    document.getElementById("btn-export-receipt")?.addEventListener("click", async () => {
+      if (!this.lastReceipt || this.pendingProposal) return;
+      const json = JSON.stringify(this.lastReceipt, null, 2);
+      try {
+        await navigator.clipboard.writeText(json);
+        this._setBanner(
+          `Copied full local receipt JSON (${this.lastReceipt.shortHash}…, ${this.lastReceipt.rulesVersion}). Contains node IDs & edge labels — review before sharing.`
+        );
+      } catch {
+        const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `flowforge-receipt-${this.lastReceipt.shortHash}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        this._setBanner(
+          `Downloaded full local receipt JSON (${this.lastReceipt.shortHash}…). Contains node IDs & edge labels — review before sharing.`
+        );
+      }
+    });
+
+    document.getElementById("btn-verify-receipt-json")?.addEventListener("click", async () => {
+      const raw = window.prompt("Paste exported FlowForge receipt JSON to recompute under current rules:");
+      if (!raw || !raw.trim()) return;
+      try {
+        const parsed = JSON.parse(raw);
+        const res = await verifyExportedReceipt(parsed);
+        if (!res.ok) {
+          this._setBanner(res.reason);
+          return;
+        }
+        const status = !res.rulesVersionMatched
+          ? `Rules version changed (${res.expectedRulesVersion} -> ${res.actualRulesVersion})`
+          : res.hashMatched
+            ? `Recomputed under ${res.actualRulesVersion} · same digest`
+            : `MISMATCH under ${res.actualRulesVersion}`;
+        this._setBanner(
+          `${status} · Score ${res.recomputedScore}/100 · Paths ${res.recomputedPaths} · Critical ${res.recomputedCritical}`
+        );
+      } catch {
+        this._setBanner("Invalid JSON format. Paste a complete FlowForge receipt JSON.");
+      }
     });
 
     document.getElementById("btn-clear-proposal")?.addEventListener("click", () => {
@@ -238,15 +328,23 @@ class FlowForgePage {
       const kindSel = document.getElementById("edge-kind-select");
       const opSel = document.getElementById("edge-op-select");
       const lblInput = document.getElementById("edge-label-input");
-      const res = this.connectNodes({
+      const res = this.connectOrUpdateEdge({
         from: fromSel.value,
         to: toSel.value,
         kind: kindSel.value,
         op: opSel?.value || "",
         label: lblInput.value.trim(),
       });
-      this._setBanner(res.ok ? `Connected ${fromSel.value} -> ${toSel.value}.` : res.reason);
-      if (res.ok) lblInput.value = "";
+      if (res.ok) {
+        this._setBanner(
+          res.updated
+            ? `Updated edge ${fromSel.value} -> ${toSel.value} (${res.edge.kind}${res.edge.op ? ` · op=${res.edge.op}` : ""}).`
+            : `Connected ${fromSel.value} -> ${toSel.value}.`
+        );
+        lblInput.value = "";
+      } else {
+        this._setBanner(res.reason);
+      }
     });
 
     document.getElementById("btn-disconnect-edge")?.addEventListener("click", () => {
@@ -296,18 +394,49 @@ class FlowForgePage {
 
   undo() {
     if (!this.history.length) return { ok: false, reason: "Nothing to undo." };
+    const prevSelectedEndpoints =
+      this.selectedEdge
+        ? { from: this.selectedEdge.from, to: this.selectedEdge.to }
+        : typeof document !== "undefined"
+          ? {
+              from: document.getElementById("edge-from-select")?.value || "",
+              to: document.getElementById("edge-to-select")?.value || "",
+            }
+          : null;
     this.graph = JSON.parse(this.history.pop());
     this.graphVersion += 1;
     this.pendingProposal = null;
     this.pipelineState = "idle";
     this.selectedNodeId = null;
-    this.selectedEdge = null;
+    const restoredEdge =
+      prevSelectedEndpoints?.from && prevSelectedEndpoints?.to
+        ? this.graph.edges.find((e) => e.from === prevSelectedEndpoints.from && e.to === prevSelectedEndpoints.to) || null
+        : null;
+    this.selectedEdge = restoredEdge;
     this._invalidateReceipt("Undid last change; previous receipt cleared.");
     if (typeof document !== "undefined") {
       const presetSelect = document.getElementById("preset-select");
       if (presetSelect && PRESETS[this.graph.presetId]) presetSelect.value = this.graph.presetId;
     }
     this.refresh();
+    // 撤销后将恢复的边属性同步回编辑栏（防止残留撤销前的 kind/op）
+    if (typeof document !== "undefined") {
+      const fromSel = document.getElementById("edge-from-select");
+      const toSel = document.getElementById("edge-to-select");
+      const kindSel = document.getElementById("edge-kind-select");
+      const opSel = document.getElementById("edge-op-select");
+      const lblInput = document.getElementById("edge-label-input");
+      if (restoredEdge) {
+        if (fromSel) fromSel.value = restoredEdge.from;
+        if (toSel) toSel.value = restoredEdge.to;
+        if (kindSel && EDGE_KINDS[restoredEdge.kind]) kindSel.value = restoredEdge.kind;
+        if (opSel) opSel.value = restoredEdge.op || "";
+      } else {
+        if (kindSel) kindSel.value = "sync";
+        if (opSel) opSel.value = "";
+      }
+      if (lblInput) lblInput.value = "";
+    }
     return { ok: true, state: this.readState() };
   }
 
@@ -371,9 +500,149 @@ class FlowForgePage {
     if (typeof document !== "undefined") {
       const select = document.getElementById("preset-select");
       if (select) select.value = presetId;
+      // 切换模板时清空上一张图残留的连线类型、业务操作与标签
+      const kindSel = document.getElementById("edge-kind-select");
+      const opSel = document.getElementById("edge-op-select");
+      const lblInput = document.getElementById("edge-label-input");
+      if (kindSel) kindSel.value = "sync";
+      if (opSel) opSel.value = "";
+      if (lblInput) lblInput.value = "";
     }
     this.refresh();
     return { ok: true, state: this.readState() };
+  }
+
+  _autoLabelForChallengeEdge(op, kind) {
+    if (op === "order_write") return "Write Order";
+    if (op) return `Write Order? (${op})`;
+    return kind === "db_write" ? "DB Write (no op)" : kind || "sync";
+  }
+
+  _buildChallengePair() {
+    const graphA = clonePreset("fragile-shop");
+    const edgeA = graphA.edges.find((e) => e.from === "order_svc" && e.to === "primary_db");
+    if (edgeA) {
+      edgeA.kind = "db_write";
+      edgeA.op = "inventory_result";
+      edgeA.label = this._autoLabelForChallengeEdge("inventory_result", "db_write");
+      edgeA.autoLabel = true;
+    }
+    const graphB = clonePreset("fragile-shop");
+    const edgeB = graphB.edges.find((e) => e.from === "order_svc" && e.to === "primary_db");
+    if (edgeB) {
+      edgeB.kind = "db_write";
+      edgeB.op = "order_write";
+      edgeB.label = this._autoLabelForChallengeEdge("order_write", "db_write");
+      edgeB.autoLabel = true;
+    }
+    return {
+      A: { graph: graphA, audit: auditArchitecture(graphA) },
+      B: { graph: graphB, audit: auditArchitecture(graphB) },
+    };
+  }
+
+  loadChallengeVariant(variant) {
+    const pair = this._buildChallengePair();
+    const target = variant === "A" ? pair.A : pair.B;
+    this._pushHistory();
+    this.graph = deepCloneGraph(target.graph);
+    this.pendingProposal = null;
+    this.pipelineState = "idle";
+    this.selectedNodeId = null;
+    this.selectedEdge = this.graph.edges.find((e) => e.from === "order_svc" && e.to === "primary_db") || null;
+    this._invalidateReceipt(
+      variant === "A"
+        ? "Loaded Challenge Diagram A (op=inventory_result · 2/3 paths). Change op to order_write and click Connect to update in one step."
+        : "Loaded Challenge Diagram B (op=order_write · 3/3 paths)."
+    );
+    // 先刷新重建新模板的节点下拉选项，再精准选中 order_svc -> primary_db，避免跨模板切入时选错边
+    this.refresh();
+    if (typeof document !== "undefined") {
+      const presetSel = document.getElementById("preset-select");
+      if (presetSel) presetSel.value = "fragile-shop";
+      const fromSel = document.getElementById("edge-from-select");
+      const toSel = document.getElementById("edge-to-select");
+      const kindSel = document.getElementById("edge-kind-select");
+      const opSel = document.getElementById("edge-op-select");
+      if (fromSel) fromSel.value = "order_svc";
+      if (toSel) toSel.value = "primary_db";
+      if (kindSel) kindSel.value = "db_write";
+      if (opSel) opSel.value = variant === "A" ? "inventory_result" : "order_write";
+    }
+    return { ok: true, variant, audit: this.lastAudit };
+  }
+
+  renderChallenge() {
+    if (typeof document === "undefined") return;
+    const body = document.getElementById("challenge-body");
+    const toggleBtn = document.getElementById("btn-challenge-toggle");
+    const metaA = document.getElementById("challenge-meta-a");
+    const metaB = document.getElementById("challenge-meta-b");
+    const btnA = document.getElementById("btn-challenge-a");
+    const btnB = document.getElementById("btn-challenge-b");
+    const resultBox = document.getElementById("challenge-result");
+    const verdictLine = document.getElementById("challenge-verdict-line");
+    const statesBox = document.getElementById("challenge-states");
+    if (!body || !metaA || !metaB) return;
+
+    body.hidden = this.challengeCollapsed;
+    if (toggleBtn) {
+      toggleBtn.textContent = this.challengeCollapsed ? this.t("challengeShow") : this.t("challengeHide");
+    }
+
+    const pair = this._buildChallengePair();
+    metaA.textContent = `${pair.A.audit.nodeCount} nodes · ${pair.A.audit.edgeCount} edges · Score ${pair.A.audit.score}/100`;
+    metaB.textContent = `${pair.B.audit.nodeCount} nodes · ${pair.B.audit.edgeCount} edges · Score ${pair.B.audit.score}/100`;
+
+    if (btnA) {
+      btnA.dataset.selected = String(this.challengeChoice === "A");
+      btnA.dataset.outcome = this.challengeChoice ? "fail" : "";
+    }
+    if (btnB) {
+      btnB.dataset.selected = String(this.challengeChoice === "B");
+      btnB.dataset.outcome = this.challengeChoice ? "pass" : "";
+    }
+
+    if (!resultBox || !verdictLine || !statesBox) return;
+    if (!this.challengeChoice) {
+      resultBox.hidden = true;
+      return;
+    }
+
+    resultBox.hidden = false;
+    const isZh = this.lang === "zh";
+    const bpA = pair.A.audit.businessPaths.results.find((r) => r.id === "bp_place_order");
+    const bpB = pair.B.audit.businessPaths.results.find((r) => r.id === "bp_place_order");
+    const pickedCorrect = this.challengeChoice === "B";
+
+    verdictLine.textContent = isZh
+      ? `${pickedCorrect ? "答对了！" : "注意陷阱："}两张图拓扑完全相同且同为 ${pair.A.audit.score}/100，但 Diagram A 的 order_svc → primary_db 声明的是 inventory_result，触发 PATH-001（${pair.A.audit.businessPaths.passed}/${pair.A.audit.businessPaths.total}，${pair.A.audit.criticalCount} Critical）；只有 Diagram B 保留了 order_write（${pair.B.audit.businessPaths.passed}/${pair.B.audit.businessPaths.total}，${pair.B.audit.criticalCount} Critical）。`
+      : `${pickedCorrect ? "Correct!" : "Trap caught:"} Both diagrams share identical connections and score ${pair.A.audit.score}/100, yet Diagram A declares op="inventory_result" and breaks PATH-001 (${pair.A.audit.businessPaths.passed}/${pair.A.audit.businessPaths.total} paths, ${pair.A.audit.criticalCount} critical). Only Diagram B preserves op="order_write" (${pair.B.audit.businessPaths.passed}/${pair.B.audit.businessPaths.total} paths, ${pair.B.audit.criticalCount} critical).`;
+
+    const curOrderEdge = this.graph.edges.find((e) => e.from === "order_svc" && e.to === "primary_db");
+    const committedStatus = curOrderEdge?.op === "order_write"
+      ? (isZh ? "正式画布：已保留 order_write" : "Committed Canvas: order_write active")
+      : curOrderEdge
+        ? (isZh ? `正式画布：当前 op=${curOrderEdge.op || "(空)"}` : `Committed Canvas: op=${curOrderEdge.op || "(none)"}`)
+        : (isZh ? "正式画布：已切换到其他模板/已断开" : "Committed Canvas: different topology");
+
+    statesBox.textContent = "";
+    const chips = [
+      { text: isZh ? "图上连通：A 可达 · B 可达" : "Reachable: A Yes · B Yes", cls: "" },
+      {
+        text: isZh
+          ? `操作匹配：A ${bpA?.survived ? "通过" : "失败"} · B ${bpB?.survived ? "通过" : "失败"}`
+          : `Operation Match: A ${bpA?.survived ? "PASS" : "FAIL"} · B ${bpB?.survived ? "PASS" : "FAIL"}`,
+        cls: pickedCorrect ? "ok" : "bad",
+      },
+      { text: committedStatus, cls: curOrderEdge?.op === "order_write" ? "ok" : "bad" },
+    ];
+    for (const c of chips) {
+      const span = document.createElement("span");
+      span.className = `state-chip ${c.cls}`.trim();
+      span.textContent = c.text;
+      statesBox.appendChild(span);
+    }
   }
 
   // --- 纯函数图变更核心（供手动编辑与 Agent 候选图共用） ---
@@ -481,6 +750,56 @@ class FlowForgePage {
     this._invalidateReceipt();
     this.refresh();
     return { ok: true, edge: res.edge, audit: this.lastAudit };
+  }
+
+  /**
+   * 手动编辑栏专用：若边已存在且用户修改了 kind / op / label，支持单步原地更新并可一次撤销。
+   */
+  connectOrUpdateEdge({ from, to, kind = "sync", op = "", label = "" }) {
+    const existing = this.graph.edges.find((e) => e.from === from && e.to === to);
+    if (!existing) {
+      return this.connectNodes({ from, to, kind, op, label });
+    }
+    const nextKind = EDGE_KINDS[kind] ? kind : "sync";
+    const nextOp = String(op || "").trim();
+    const trimmedInputLabel = String(label || "").trim();
+    const isManagedAutoLabel = Boolean(existing.autoLabel);
+    let nextLabel;
+    let nextAutoLabel = isManagedAutoLabel;
+    if (trimmedInputLabel) {
+      // 用户显式输入自定义备注，永久保留并不再自动改写
+      nextLabel = trimmedInputLabel;
+      nextAutoLabel = false;
+    } else if (isManagedAutoLabel) {
+      nextLabel = this._autoLabelForChallengeEdge(nextOp, nextKind);
+    } else {
+      nextLabel = existing.label || "";
+    }
+
+    const sameKind = (existing.kind || "sync") === nextKind;
+    const sameOp = (existing.op || "") === nextOp;
+    const sameLabel = (existing.label || "") === nextLabel;
+    if (sameKind && sameOp && sameLabel) {
+      return { ok: false, reason: `Edge "${from} -> ${to}" already exists with identical settings.` };
+    }
+
+    const candidate = deepCloneGraph(this.graph);
+    const target = candidate.edges.find((e) => e.from === from && e.to === to);
+    target.kind = nextKind;
+    if (nextOp) target.op = nextOp;
+    else delete target.op;
+    target.label = nextLabel;
+    if (nextAutoLabel) target.autoLabel = true;
+    else delete target.autoLabel;
+
+    this._pushHistory();
+    this.graph = candidate;
+    this.selectedEdge = target;
+    this.pendingProposal = null;
+    this.pipelineState = "idle";
+    this._invalidateReceipt();
+    this.refresh();
+    return { ok: true, updated: true, edge: target, audit: this.lastAudit };
   }
 
   disconnectNodes(args) {
@@ -602,7 +921,7 @@ class FlowForgePage {
     const proposal = buildFlawedAsyncProposal(this.graph);
     if (!proposal.applicable) {
       this._setBanner(proposal.reason);
-      return { ok: false, applicable: false, reason: proposal.reason };
+      return { ok: false, applicable: false, suggestPreset: proposal.suggestPreset, reason: proposal.reason };
     }
     this.pendingProposal = proposal;
     this.pipelineState = proposal.verdict === "VETOED" ? "vetoed" : "idle";
@@ -615,6 +934,7 @@ class FlowForgePage {
     return {
       ok: true,
       verdict: proposal.verdict,
+      demoKind: proposal.demoKind,
       summary: proposal.summary,
       beforeScore: proposal.beforeScore,
       afterScore: proposal.afterScore,
@@ -622,10 +942,17 @@ class FlowForgePage {
     };
   }
 
-  async runAuditWithReceipt() {
+  async runAuditWithReceipt(provenance = null) {
     const versionAtStart = this.graphVersion;
     const audit = auditArchitecture(this.graph);
-    const receipt = await computeAuditReceipt(this.graph, audit);
+    const receipt = await computeAuditReceipt(this.graph, audit, {
+      provenance: provenance || {
+        action: "audit_architecture",
+        actor: "agent_or_visitor",
+        decision: "none",
+        diffSummary: "Read-only snapshot of committed canvas",
+      },
+    });
     if (versionAtStart !== this.graphVersion) {
       return { ok: false, reason: "Canvas changed while computing digest; discarded stale receipt." };
     }
@@ -640,12 +967,14 @@ class FlowForgePage {
     if (!this.lastReceipt) return { ok: false, reason: "No receipt to verify." };
     const versionAtStart = this.graphVersion;
     const freshAudit = auditArchitecture(this.graph);
-    const recomputed = await computeAuditReceipt(this.graph, freshAudit);
+    const recomputed = await computeAuditReceipt(this.graph, freshAudit, {
+      provenance: this.lastReceipt.provenance,
+    });
     if (versionAtStart !== this.graphVersion) {
       return { ok: false, reason: "Canvas changed during re-verification." };
     }
     const matches = recomputed.sha256 === this.lastReceipt.sha256;
-    this.receiptCheckStatus = matches ? "Re-check MATCHED" : "MISMATCH (canvas changed)";
+    this.receiptCheckStatus = matches ? "Recomputed · same result" : "MISMATCH (canvas changed)";
     this.refresh();
     return { ok: true, matches, expected: this.lastReceipt.sha256, actual: recomputed.sha256 };
   }
@@ -680,7 +1009,14 @@ class FlowForgePage {
     this.lastReceipt = null;
     this.refresh();
 
-    const receipt = await computeAuditReceipt(this.graph, plan.afterAudit);
+    const receipt = await computeAuditReceipt(this.graph, plan.afterAudit, {
+      provenance: {
+        action: "apply_resilience_patch",
+        actor: "visitor_confirmed",
+        decision: "approved",
+        diffSummary: `${plan.beforeScore} -> ${plan.afterScore}; ${plan.actionsTaken.join("; ")}`,
+      },
+    });
     // 防止在 await 期间用户点 Undo 导致异步旧回执写回
     if (versionAfterCommit !== this.graphVersion) {
       return { ok: true, changed: true, verdict: "APPROVED", staleReceiptDiscarded: true };
@@ -719,6 +1055,7 @@ class FlowForgePage {
     if (typeof document === "undefined") return;
     this._syncNodeDropdowns();
     this.syncOutputs();
+    this.renderChallenge();
     this.renderInspector();
   }
 
@@ -799,6 +1136,14 @@ class FlowForgePage {
         `PATHS ${activeAudit.businessPaths.passed}/${activeAudit.businessPaths.total}`;
     }
 
+    const auditBtn = document.getElementById("btn-audit");
+    if (auditBtn) {
+      auditBtn.disabled = Boolean(this.pendingProposal);
+      auditBtn.title = this.pendingProposal
+        ? "Dismiss candidate preview before auditing the committed canvas."
+        : "Audit the committed canvas and generate a local SHA-256 receipt.";
+    }
+
     // 全部使用安全 textContent 构建 DOM（杜绝 DOM XSS）
     if (proposalBox && proposalText) {
       proposalText.textContent = "";
@@ -808,11 +1153,15 @@ class FlowForgePage {
         const strong = document.createElement("strong");
         strong.textContent = this.pendingProposal.verdict;
         proposalText.appendChild(strong);
-        proposalText.appendChild(document.createTextNode(` · ${this.pendingProposal.summary}`));
+        proposalText.appendChild(
+          document.createTextNode(
+            ` · Committed ${this.lastAudit.businessPaths.passed}/${this.lastAudit.businessPaths.total} (${this.lastAudit.score}/100) vs Candidate ${this.pendingProposal.afterAudit.businessPaths.passed}/${this.pendingProposal.afterAudit.businessPaths.total} (${this.pendingProposal.afterScore}/100) · Committed canvas untouched`
+          )
+        );
         proposalText.appendChild(document.createElement("br"));
         const detail = this.pendingProposal.vetoReasons.length
-          ? `Blocked: ${this.pendingProposal.vetoReasons.join(" | ")}`
-          : `Score ${this.pendingProposal.beforeScore} -> ${this.pendingProposal.afterScore}`;
+          ? `${this.pendingProposal.summary} — Blocked: ${this.pendingProposal.vetoReasons.join(" | ")}`
+          : `${this.pendingProposal.summary} — Score ${this.pendingProposal.beforeScore} -> ${this.pendingProposal.afterScore}`;
         proposalText.appendChild(document.createTextNode(detail));
       } else {
         proposalBox.hidden = true;
@@ -881,7 +1230,10 @@ class FlowForgePage {
     if (receiptWrap && receiptEl) {
       if (this.lastReceipt && !this.pendingProposal) {
         receiptWrap.hidden = false;
-        receiptEl.textContent = `SHA-256: ${this.lastReceipt.shortHash}… · SCORE ${this.lastReceipt.score}/100 · ${this.receiptCheckStatus || "Generated locally"}`;
+        receiptEl.textContent =
+          `${this.lastReceipt.rulesVersion} · SHA-256 ${this.lastReceipt.shortHash}… · ` +
+          `SCORE ${this.lastReceipt.score}/100 · PATHS ${this.lastReceipt.pathsPassed}/${this.lastReceipt.pathsTotal} · ` +
+          `${this.receiptCheckStatus || "Generated locally"}`;
       } else {
         receiptWrap.hidden = true;
         receiptEl.textContent = "";

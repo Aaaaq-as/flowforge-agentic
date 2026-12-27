@@ -11,11 +11,68 @@
 
 import { NODE_TYPES } from "./presets.js";
 
-export const AUDIT_RULES_VERSION = "flowforge-rules/3.0";
+export const AUDIT_RULES_VERSION = "flowforge-rules/3.2";
+
+/**
+ * 统一解析业务路径的 allowAsync 有效值（审计、回执快照与跨站桥共用，杜绝缺省值漂移）：
+ * - 显式传入布尔值时严格按该值生效；
+ * - 未传入时：事件路径（requiredEventOp）缺省 true，普通路径与操作路径（requiredOperation）缺省 false。
+ */
+export function resolveAllowAsync(bp) {
+  if (bp?.allowAsync !== undefined) return Boolean(bp.allowAsync);
+  return Boolean(bp?.requiredEventOp);
+}
+
+/**
+ * 统一根据 businessPaths 实际约束计算验证等级（站内预设与匿名跨站共用，绝不硬编码）。
+ * - rules_only: 无业务路径声明
+ * - topology_only: 所有路径仅检查连通性
+ * - operation_semantic: 所有路径均含 requiredOperation 或 requiredEventOp
+ * - mixed: 同时包含操作/事件约束路径与纯拓扑路径
+ */
+export function computeVerificationLevel(businessPaths) {
+  const specs = Array.isArray(businessPaths) ? businessPaths : [];
+  if (specs.length === 0) return "rules_only";
+  const semanticCount = specs.filter((bp) => Boolean(bp?.requiredOperation || bp?.requiredEventOp)).length;
+  if (semanticCount === 0) return "topology_only";
+  if (semanticCount === specs.length) return "operation_semantic";
+  return "mixed";
+}
 
 function isSyncEdge(edge) {
   const kind = edge.kind || "sync";
   return kind !== "async_pub" && kind !== "async_sub";
+}
+
+/**
+ * 业务路径边语义校验（与同步环检测 isSyncEdge 解耦）：
+ * - auth_check 仅用于鉴权，不可充当业务请求入口或事件回传；
+ * - db_read / db_write 仅可指向 database / cache，且不可用于纯服务入口段（serviceOnly）；
+ * - async_pub 仅可指向 queue，async_sub 仅可来自 queue（且需 allowAsync=true）。
+ */
+function isValidBusinessEdge(edge, srcNode, dstNode, { allowAsync = true, serviceOnly = false } = {}) {
+  if (!srcNode || !dstNode) return false;
+  const kind = edge.kind || "sync";
+
+  if (kind === "auth_check") return false;
+
+  if (kind === "async_pub") {
+    return Boolean(allowAsync && dstNode.type === "queue");
+  }
+  if (kind === "async_sub") {
+    return Boolean(allowAsync && srcNode.type === "queue");
+  }
+  if (kind === "db_read" || kind === "db_write") {
+    if (serviceOnly) return false;
+    return dstNode.type === "database" || dstNode.type === "cache";
+  }
+  if (kind === "sync") {
+    if (serviceOnly) {
+      return dstNode.type !== "database" && dstNode.type !== "cache" && dstNode.type !== "queue";
+    }
+    return dstNode.type !== "queue";
+  }
+  return false;
 }
 
 function isReadEdge(edge, dstNode) {
@@ -101,7 +158,7 @@ export function findSyncCycles(nodes, edges) {
 }
 
 /**
- * BFS 路径查找（仅在声明节点集合内可达）。
+ * 广义同步可达性 BFS（仅用于防同步环检测，与业务语义校验解耦）。
  */
 function findPath(nodes, edges, fromId, toId, allowAsync = true) {
   const validIds = new Set(nodes.map((n) => n.id));
@@ -132,23 +189,119 @@ function findPath(nodes, edges, fromId, toId, allowAsync = true) {
 }
 
 /**
- * 验证操作级约束：指定执行主体 actor 到 target 的操作 op（严格校验边类型与 op，缺失 op 不放行）。
+ * 业务语义路径查找：严格校验每一跳的边类型与端点角色，若仅存在非法类型边则指出第一条不合规步骤。
  */
-function verifyRequiredOperation(nodes, edges, req) {
+function findBusinessPath(nodes, edges, fromId, toId, { allowAsync = true, serviceOnly = false } = {}) {
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  if (!nodeMap.has(fromId) || !nodeMap.has(toId)) return { ok: false, path: null, invalidEdge: null };
+  if (fromId === toId) return { ok: true, path: [fromId], invalidEdge: null };
+
+  const adj = new Map();
+  for (const e of edges) {
+    const src = nodeMap.get(e.from);
+    const dst = nodeMap.get(e.to);
+    if (!isValidBusinessEdge(e, src, dst, { allowAsync, serviceOnly })) continue;
+    if (!adj.has(e.from)) adj.set(e.from, []);
+    adj.get(e.from).push(e.to);
+  }
+
+  const queue = [[fromId]];
+  const visited = new Set([fromId]);
+  while (queue.length) {
+    const path = queue.shift();
+    const cur = path[path.length - 1];
+    for (const nxt of adj.get(cur) || []) {
+      if (nxt === toId) return { ok: true, path: path.concat(nxt), invalidEdge: null };
+      if (!visited.has(nxt)) {
+        visited.add(nxt);
+        queue.push(path.concat(nxt));
+      }
+    }
+  }
+
+  // 诊断：若忽略边语义时图上连通，找出第一条不合规的边用于明确报错
+  const rawPath = findPath(nodes, edges, fromId, toId, true);
+  let invalidEdge = null;
+  if (rawPath && rawPath.length >= 2) {
+    for (let i = 0; i < rawPath.length - 1; i++) {
+      const u = rawPath[i];
+      const v = rawPath[i + 1];
+      const src = nodeMap.get(u);
+      const dst = nodeMap.get(v);
+      const segEdges = edges.filter((e) => e.from === u && e.to === v);
+      const hasValid = segEdges.some((e) => isValidBusinessEdge(e, src, dst, { allowAsync, serviceOnly }));
+      if (!hasValid && segEdges[0]) {
+        invalidEdge = segEdges[0];
+        break;
+      }
+    }
+  }
+  return { ok: false, path: null, invalidEdge };
+}
+
+/**
+ * 验证操作级约束：指定执行主体 actor 到 target 的操作 op。
+ * - 严格校验边类型、op 与端点角色（例如 db_write/db_read 目标必须为 database 或 cache，不能是 service）；
+ * - 仅当有效操作类型为 db_read 时才允许 allowCacheHop，严禁两次缓存读取冒充 db_write。
+ */
+function verifyRequiredOperation(nodes, edges, req, allowAsync = false) {
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const actorNode = nodeMap.get(req.actor);
+  const targetNode = nodeMap.get(req.target);
+  if (!actorNode || !targetNode) {
+    return {
+      ok: false,
+      reason: `Missing required operation node(s): ${[!actorNode && req.actor, !targetNode && req.target].filter(Boolean).join(", ")}`,
+    };
+  }
+
   const expectedKind = req.kind || (req.allowCacheHop ? "db_read" : null);
 
-  // 1. 直接边匹配
-  const direct = edges.find((e) => {
+  if (req.allowCacheHop && expectedKind !== "db_read") {
+    return {
+      ok: false,
+      reason: `Invalid operation constraint: allowCacheHop is only valid for db_read operations, not "${expectedKind}".`,
+    };
+  }
+
+  if (!allowAsync && (expectedKind === "async_pub" || expectedKind === "async_sub")) {
+    return {
+      ok: false,
+      reason: `Async operation kind "${expectedKind}" is disallowed when allowAsync=false.`,
+    };
+  }
+
+  // 1. 直接边匹配（同时校验端点角色、边类型与当前路径的 allowAsync 限制）
+  const matchingDirectEdges = edges.filter((e) => {
     if (e.from !== req.actor || e.to !== req.target) return false;
     if (expectedKind && e.kind !== expectedKind) return false;
     if (req.op && e.op !== req.op) return false;
     return true;
   });
-  if (direct) return { ok: true, viaPath: [req.actor, req.target] };
+  for (const e of matchingDirectEdges) {
+    if (isValidBusinessEdge(e, actorNode, targetNode, { allowAsync, serviceOnly: false })) {
+      return { ok: true, viaPath: [req.actor, req.target] };
+    }
+    if (!allowAsync && (e.kind === "async_pub" || e.kind === "async_sub")) {
+      return {
+        ok: false,
+        reason: `Async edge "${e.kind}" on ${req.actor} -> ${req.target} is disallowed when allowAsync=false.`,
+      };
+    }
+    return {
+      ok: false,
+      reason: `Invalid endpoint role for "${e.kind || "sync"}" on ${req.actor} (${actorNode.type}) -> ${req.target} (${targetNode.type}): ${e.kind === "db_read" || e.kind === "db_write" ? "target must be database or cache" : "incompatible node types"}.`,
+    };
+  }
 
-  // 2. 若允许经由 Cache 读取（两段边必须全部满足 db_read 语义且严格匹配 req.op）
-  if (req.allowCacheHop) {
+  // 2. 若允许经由 Cache 读取（仅当 expectedKind === "db_read" 时允许，两段边均校验端点角色与 op）
+  if (req.allowCacheHop && expectedKind === "db_read") {
+    if (targetNode.type !== "database" && targetNode.type !== "cache") {
+      return {
+        ok: false,
+        reason: `Invalid target role "${targetNode.type}" for db_read cache hop to ${req.target}: expected database or cache.`,
+      };
+    }
     for (const e1 of edges) {
       if (e1.from !== req.actor) continue;
       if (e1.kind !== "db_read") continue;
@@ -172,15 +325,18 @@ function verifyRequiredOperation(nodes, edges, req) {
 }
 
 /**
- * 验证事件/回调操作（同步同 op 直连，或通过 Queue 节点的 async_pub + async_sub 同 op 严格闭环）。
+ * 验证事件/回调操作：
+ * - 同步分支：严格要求 sync 边且 op 匹配（严禁 auth_check / db_read / db_write 冒充）；
+ * - 异步分支：仅当 allowAsync !== false 时，允许经由 Queue 节点的 async_pub + async_sub 同 op 闭环。
  */
-function verifyEventDelivery(nodes, edges, fromId, toId, eventOp) {
+function verifyEventDelivery(nodes, edges, fromId, toId, eventOp, allowAsync = true) {
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
   const syncHit = edges.find(
-    (e) => e.from === fromId && e.to === toId && isSyncEdge(e) && e.op === eventOp
+    (e) => e.from === fromId && e.to === toId && (e.kind || "sync") === "sync" && e.op === eventOp
   );
   if (syncHit) return { ok: true, path: [fromId, toId] };
 
+  let foundAsyncChain = null;
   for (const pub of edges) {
     if (pub.from !== fromId || pub.kind !== "async_pub" || pub.op !== eventOp) continue;
     const qNode = nodeMap.get(pub.to);
@@ -188,11 +344,34 @@ function verifyEventDelivery(nodes, edges, fromId, toId, eventOp) {
     const sub = edges.find(
       (s) => s.from === qNode.id && s.to === toId && s.kind === "async_sub" && s.op === eventOp
     );
-    if (sub) return { ok: true, path: [fromId, qNode.id, toId] };
+    if (sub) {
+      foundAsyncChain = [fromId, qNode.id, toId];
+      break;
+    }
+  }
+
+  if (foundAsyncChain) {
+    if (!allowAsync) {
+      return {
+        ok: false,
+        reason: `Async queue delivery (${foundAsyncChain.join(" -> ")}) is disallowed when allowAsync=false for event "${eventOp}"; requires direct sync delivery.`,
+      };
+    }
+    return { ok: true, path: foundAsyncChain };
+  }
+
+  const mismatchedEdge = edges.find((e) => e.from === fromId && e.to === toId && e.op === eventOp);
+  if (mismatchedEdge) {
+    return {
+      ok: false,
+      reason: `Invalid edge kind "${mismatchedEdge.kind || "sync"}" on ${fromId} -> ${toId} for event "${eventOp}": requires sync${allowAsync ? " or async_pub -> queue -> async_sub" : ""}.`,
+    };
   }
   return {
     ok: false,
-    reason: `Broken delivery for event "${eventOp}": requires sync edge or async_pub -> queue -> async_sub with op="${eventOp}" from ${fromId} to ${toId}`,
+    reason: allowAsync
+      ? `Broken delivery for event "${eventOp}": requires sync edge or async_pub -> queue -> async_sub with op="${eventOp}" from ${fromId} to ${toId}`
+      : `Broken sync delivery for event "${eventOp}": allowAsync=false requires a direct sync edge with op="${eventOp}" from ${fromId} to ${toId}`,
   };
 }
 
@@ -218,19 +397,51 @@ export function verifyBusinessPaths(graph, overrideSpecs = null) {
       continue;
     }
 
-    // 1. 若定义了操作级主体约束（例如 Order Write 必须由 order_svc 写 primary_db）
+    // 1. 若定义了操作级主体约束：严格验证 from -> (可选 via) -> actor -> target -> to 属于同一条真实连通路径
     if (bp.requiredOperation) {
-      const ingress = bp.via ? findPath(nodes, edges, bp.from, bp.via, bp.allowAsync) : [bp.from];
-      if (!ingress) {
+      const req = bp.requiredOperation;
+      const allowAsync = resolveAllowAsync(bp);
+      let ingressPath = null;
+      let ingressBad = null;
+      let ingressFailMsg = "";
+
+      if (bp.via && bp.via !== req.actor) {
+        const leg1 = findBusinessPath(nodes, edges, bp.from, bp.via, { allowAsync, serviceOnly: true });
+        if (!leg1.ok) {
+          ingressBad = leg1.invalidEdge;
+          ingressFailMsg = `No valid service ingress path from ${bp.from} to ${bp.via}`;
+        } else {
+          const leg2 = findBusinessPath(nodes, edges, bp.via, req.actor, { allowAsync, serviceOnly: true });
+          if (!leg2.ok) {
+            ingressBad = leg2.invalidEdge;
+            ingressFailMsg = `No valid service path from via "${bp.via}" to operation actor "${req.actor}"`;
+          } else {
+            ingressPath = leg1.path.concat(leg2.path.slice(1));
+          }
+        }
+      } else {
+        const leg = findBusinessPath(nodes, edges, bp.from, req.actor, { allowAsync, serviceOnly: true });
+        if (!leg.ok) {
+          ingressBad = leg.invalidEdge;
+          ingressFailMsg = `No valid service ingress path from ${bp.from} to operation actor "${req.actor}"`;
+        } else {
+          ingressPath = leg.path;
+        }
+      }
+
+      if (!ingressPath) {
         results.push({
           ...bp,
           survived: false,
           path: null,
-          reason: `No reachable ingress path from ${bp.from} to ${bp.via}`,
+          reason: ingressBad
+            ? `Invalid service ingress edge ${ingressBad.from} -> ${ingressBad.to} (kind="${ingressBad.kind || "sync"}"): expected sync service call to reach ${req.actor}.`
+            : ingressFailMsg,
         });
         continue;
       }
-      const opCheck = verifyRequiredOperation(nodes, edges, bp.requiredOperation);
+
+      const opCheck = verifyRequiredOperation(nodes, edges, req, allowAsync);
       if (!opCheck.ok) {
         results.push({
           ...bp,
@@ -240,30 +451,62 @@ export function verifyBusinessPaths(graph, overrideSpecs = null) {
         });
         continue;
       }
-      const fullPath = ingress.concat(opCheck.viaPath.slice(1));
+
+      let egressPath = [req.target];
+      if (req.target !== bp.to) {
+        const tail = findBusinessPath(nodes, edges, req.target, bp.to, { allowAsync, serviceOnly: false });
+        if (!tail.ok) {
+          results.push({
+            ...bp,
+            survived: false,
+            path: null,
+            reason: tail.invalidEdge
+              ? `Invalid edge ${tail.invalidEdge.from} -> ${tail.invalidEdge.to} (kind="${tail.invalidEdge.kind || "sync"}") between operation target "${req.target}" and declared endpoint "${bp.to}".`
+              : `Operation target "${req.target}" does not reach declared endpoint "${bp.to}".`,
+          });
+          continue;
+        }
+        egressPath = tail.path;
+      }
+
+      const fullPath = ingressPath.concat(opCheck.viaPath.slice(1)).concat(egressPath.slice(1));
       results.push({
         ...bp,
         survived: true,
         path: fullPath,
-        reason: `Operation "${bp.requiredOperation.op}" verified: ${fullPath.join(" -> ")}`,
+        reason: `Operation "${req.op}" verified: ${fullPath.join(" -> ")}`,
       });
       continue;
     }
 
-    // 2. 若定义了异步事件/回调 op 约束（严格验证 async_pub -> Queue -> async_sub 且 op 匹配）
+    // 2. 若定义了异步事件/回调 op 约束（严格尊重 allowAsync：显式 false 时禁止异步队列满足）
     if (bp.requiredEventOp) {
+      const allowAsync = resolveAllowAsync(bp);
       if (bp.via) {
+        if (!allowAsync) {
+          results.push({
+            ...bp,
+            survived: false,
+            path: null,
+            reason: `Async queue delivery via "${bp.via}" is disallowed when allowAsync=false for event "${bp.requiredEventOp}".`,
+          });
+          continue;
+        }
         const nodeMap = new Map(nodes.map((n) => [n.id, n]));
         const viaNode = nodeMap.get(bp.via);
         const pubEdges = edges.filter(
           (e) => e.to === bp.via && e.kind === "async_pub" && e.op === bp.requiredEventOp
         );
         let pubPath = null;
+        let prefixInvalidEdge = null;
         for (const pe of pubEdges) {
-          const prefix = findPath(nodes, edges, bp.from, pe.from, true);
-          if (prefix) {
-            pubPath = prefix.concat(bp.via);
+          const prefixRes = findBusinessPath(nodes, edges, bp.from, pe.from, { allowAsync: true, serviceOnly: true });
+          if (prefixRes.ok) {
+            pubPath = prefixRes.path.concat(bp.via);
             break;
+          }
+          if (!prefixInvalidEdge && prefixRes.invalidEdge) {
+            prefixInvalidEdge = prefixRes.invalidEdge;
           }
         }
         const sub = edges.find(
@@ -277,11 +520,13 @@ export function verifyBusinessPaths(graph, overrideSpecs = null) {
           reason: survived
             ? `Event "${bp.requiredEventOp}" verified: ${pubPath.concat(bp.to).join(" -> ")}`
             : !pubPath
-              ? `Missing async_pub with op="${bp.requiredEventOp}" into queue "${bp.via}" from ${bp.from}`
+              ? prefixInvalidEdge
+                ? `Invalid ingress edge ${prefixInvalidEdge.from} -> ${prefixInvalidEdge.to} (kind="${prefixInvalidEdge.kind || "sync"}") before async_pub "${bp.requiredEventOp}" into "${bp.via}".`
+                : `Missing async_pub with op="${bp.requiredEventOp}" into queue "${bp.via}" from ${bp.from}`
               : `Missing async_sub consumer with op="${bp.requiredEventOp}" from "${bp.via}" to "${bp.to}"`,
         });
       } else {
-        const ev = verifyEventDelivery(nodes, edges, bp.from, bp.to, bp.requiredEventOp);
+        const ev = verifyEventDelivery(nodes, edges, bp.from, bp.to, bp.requiredEventOp, allowAsync);
         results.push({
           ...bp,
           survived: ev.ok,
@@ -292,30 +537,36 @@ export function verifyBusinessPaths(graph, overrideSpecs = null) {
       continue;
     }
 
-    // 3. 普通自定义图仅承诺图上可达性
+    // 3. 普通业务路径与匿名拓扑可达性（校验边类型与端点角色，防 auth_check / 错误 db_write 冒充）
     if (bp.via) {
-      const firstHalf = findPath(nodes, edges, bp.from, bp.via, bp.allowAsync);
-      const secondHalf = findPath(nodes, edges, bp.via, bp.to, bp.allowAsync);
-      const survived = Boolean(firstHalf && secondHalf);
+      const firstRes = findBusinessPath(nodes, edges, bp.from, bp.via, { allowAsync: Boolean(bp.allowAsync), serviceOnly: false });
+      const secondRes = findBusinessPath(nodes, edges, bp.via, bp.to, { allowAsync: Boolean(bp.allowAsync), serviceOnly: false });
+      const survived = Boolean(firstRes.ok && secondRes.ok);
+      const bad = !firstRes.ok ? firstRes.invalidEdge : !secondRes.ok ? secondRes.invalidEdge : null;
       results.push({
         ...bp,
         survived,
-        path: survived ? firstHalf.concat(secondHalf.slice(1)) : null,
+        path: survived ? firstRes.path.concat(secondRes.path.slice(1)) : null,
         reason: survived
-          ? `Reachability verified: ${firstHalf.concat(secondHalf.slice(1)).join(" -> ")}`
-          : !firstHalf
-            ? `No reachable path from ${bp.from} to ${bp.via}`
-            : `No reachable path from ${bp.via} to ${bp.to}`,
+          ? `Reachability verified: ${firstRes.path.concat(secondRes.path.slice(1)).join(" -> ")}`
+          : bad
+            ? `Invalid edge ${bad.from} -> ${bad.to} (kind="${bad.kind || "sync"}") on path ${bp.from} -> ${bp.via} -> ${bp.to}.`
+            : !firstRes.ok
+              ? `No valid path from ${bp.from} to ${bp.via}`
+              : `No valid path from ${bp.via} to ${bp.to}`,
       });
     } else {
-      const path = findPath(nodes, edges, bp.from, bp.to, bp.allowAsync);
+      const pathRes = findBusinessPath(nodes, edges, bp.from, bp.to, { allowAsync: Boolean(bp.allowAsync), serviceOnly: false });
+      const bad = !pathRes.ok ? pathRes.invalidEdge : null;
       results.push({
         ...bp,
-        survived: Boolean(path),
-        path,
-        reason: path
-          ? `Reachability verified: ${path.join(" -> ")}`
-          : `No reachable path from ${bp.from} to ${bp.to}`,
+        survived: pathRes.ok,
+        path: pathRes.path,
+        reason: pathRes.ok
+          ? `Reachability verified: ${pathRes.path.join(" -> ")}`
+          : bad
+            ? `Invalid edge ${bad.from} -> ${bad.to} (kind="${bad.kind || "sync"}") on path ${bp.from} -> ${bp.to}.`
+            : `No valid path from ${bp.from} to ${bp.to}`,
       });
     }
   }
@@ -571,46 +822,72 @@ export function evaluateProposal(currentGraph, candidateGraph, summary = "") {
 }
 
 /**
- * 构造“漏掉队列消费者”的测试反例（仅当当前图存在同步环时适用）。
+ * 构造“漏掉队列消费者”的测试反例：
+ * 1. 若存在同步环（如 fragile-shop），用 async_pub 拆环但故意省略 async_sub 消费者；
+ * 2. 若无同步环但存在 async_sub 消费边（如 ai-rag-platform / realtime-payments），移除该消费者边构造断链反例；
+ * 3. 若均无（如 minimal-saas），返回 applicable: false 并建议切回 fragile-shop。
  */
 export function buildFlawedAsyncProposal(graph) {
-  const cycles = findSyncCycles(graph.nodes || [], graph.edges || []);
-  if (!cycles.length || cycles[0].length < 3) {
-    return { applicable: false, reason: "Current diagram has no synchronous cycle for the broken-consumer veto demo." };
-  }
   const next = {
     presetId: graph.presetId,
     title: graph.title,
-    businessPaths: (graph.businessPaths || []).map((bp) => ({ ...bp })),
+    businessPaths: (graph.businessPaths || []).map((bp) => ({
+      ...bp,
+      requiredOperation: bp.requiredOperation ? { ...bp.requiredOperation } : undefined,
+    })),
     nodes: graph.nodes.map((n) => ({ ...n })),
     edges: graph.edges.map((e) => ({ ...e })),
   };
-  let mq = next.nodes.find((n) => n.type === "queue");
-  if (!mq) {
-    mq = { id: "event_bus", label: "Async Event Queue", type: "queue", replicas: 2, x: 540, y: 340 };
-    next.nodes.push(mq);
+
+  const cycles = findSyncCycles(graph.nodes || [], graph.edges || []);
+  if (cycles.length && cycles[0].length >= 3) {
+    let mq = next.nodes.find((n) => n.type === "queue");
+    if (!mq) {
+      mq = { id: "event_bus", label: "Async Event Queue", type: "queue", replicas: 2, x: 540, y: 340 };
+      next.nodes.push(mq);
+    }
+    const lastFrom = cycles[0][cycles[0].length - 2];
+    const lastTo = cycles[0][cycles[0].length - 1];
+    const idx = next.edges.findIndex((e) => e.from === lastFrom && e.to === lastTo && isSyncEdge(e));
+    if (idx >= 0) {
+      const origOp = next.edges[idx].op;
+      next.edges.splice(idx, 1);
+      next.edges.push({
+        id: `e_flawed_pub_${lastFrom}`,
+        from: lastFrom,
+        to: mq.id,
+        label: "Publish Event (No Consumer!)",
+        kind: "async_pub",
+        op: origOp,
+      });
+    }
+    const evaluated = evaluateProposal(
+      graph,
+      autoLayoutGraph(next),
+      "Test Case Draft: Replace sync back-edge with Async Event Queue, omitting consumer subscription."
+    );
+    return { applicable: true, demoKind: "cycle-missing-consumer", ...evaluated };
   }
-  const lastFrom = cycles[0][cycles[0].length - 2];
-  const lastTo = cycles[0][cycles[0].length - 1];
-  const idx = next.edges.findIndex((e) => e.from === lastFrom && e.to === lastTo && isSyncEdge(e));
-  if (idx >= 0) {
-    const origOp = next.edges[idx].op;
-    next.edges.splice(idx, 1);
-    next.edges.push({
-      id: `e_flawed_pub_${lastFrom}`,
-      from: lastFrom,
-      to: mq.id,
-      label: "Publish Event (No Consumer!)",
-      kind: "async_pub",
-      op: origOp,
-    });
+
+  // 非电商模板（RAG / Payments）：寻找受业务路径保护的 async_sub 消费者边，构造“漏掉消费者”反例
+  const subIdx = next.edges.findIndex((e) => e.kind === "async_sub");
+  if (subIdx >= 0) {
+    const removed = next.edges[subIdx];
+    next.edges.splice(subIdx, 1);
+    const evaluated = evaluateProposal(
+      graph,
+      next,
+      `Test Case Draft: Drop async consumer ${removed.from} -> ${removed.to} (op=${removed.op || "none"}) while leaving publisher intact.`
+    );
+    return { applicable: true, demoKind: "dropped-async-consumer", ...evaluated };
   }
-  const evaluated = evaluateProposal(
-    graph,
-    autoLayoutGraph(next),
-    "Test Case Draft: Replace sync back-edge with Async Event Queue, omitting consumer subscription."
-  );
-  return { applicable: true, ...evaluated };
+
+  return {
+    applicable: false,
+    suggestPreset: "fragile-shop",
+    reason:
+      "Current diagram has no synchronous cycle or async queue consumer for the broken-consumer veto demo. Switch to Fragile E-Commerce to run it.",
+  };
 }
 
 /**
@@ -841,25 +1118,45 @@ export function exportMermaid(graph) {
   return lines.join("\n");
 }
 
-export async function computeAuditReceipt(graph, audit, { minimal = false } = {}) {
+export async function computeAuditReceipt(graph, audit, { minimal = false, provenance = null } = {}) {
+  const businessPathSpecs = (graph.businessPaths || []).map((bp) => ({
+    id: bp.id,
+    from: bp.from,
+    ...(bp.via ? { via: bp.via } : {}),
+    to: bp.to,
+    allowAsync: resolveAllowAsync(bp),
+    ...(bp.requiredOperation ? { requiredOperation: { ...bp.requiredOperation } } : {}),
+    ...(bp.requiredEventOp ? { requiredEventOp: bp.requiredEventOp } : {}),
+  }));
+
+  const businessPathEvidence = (audit.businessPaths?.results || []).map((r) => ({
+    id: r.id,
+    survived: Boolean(r.survived),
+    path: r.path || null,
+    reason: r.reason || "",
+  }));
+
   const canonicalInput = {
     rulesVersion: audit.rulesVersion || AUDIT_RULES_VERSION,
     nodes: (graph.nodes || []).map((n) => ({ id: n.id, type: n.type, replicas: Number(n.replicas ?? 1) })),
     edges: (graph.edges || []).map((e) =>
       minimal
-        ? { from: e.from, to: e.to, kind: e.kind || "sync" }
+        ? { from: e.from, to: e.to, kind: e.kind || "sync", ...(e.op ? { op: e.op } : {}) }
         : { from: e.from, to: e.to, kind: e.kind || "sync", op: e.op || "", label: e.label || "" }
     ),
+    ...(minimal ? {} : { businessPathSpecs }),
     score: audit.score,
     grade: audit.grade,
-    businessPaths: (audit.businessPaths?.results || []).map((r) => `${r.id}:${r.survived}`),
+    businessPaths: businessPathEvidence.map((r) => `${r.id}:${r.survived}`),
     findings: (audit.findings || []).map((f) => `${f.ruleId}:${f.severity}:${(f.affectedNodes || []).join(",")}`),
   };
+
   const bytes = new TextEncoder().encode(JSON.stringify(canonicalInput));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hex = Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+
   return {
     algorithm: "SHA-256",
     rulesVersion: canonicalInput.rulesVersion,
@@ -867,7 +1164,59 @@ export async function computeAuditReceipt(graph, audit, { minimal = false } = {}
     shortHash: hex.slice(0, 16),
     score: audit.score,
     grade: audit.grade,
-    ...(minimal ? {} : { inputSnapshot: canonicalInput }),
+    pathsPassed: audit.businessPaths?.passed ?? 0,
+    pathsTotal: audit.businessPaths?.total ?? 0,
+    criticalCount: audit.criticalCount ?? 0,
+    ...(minimal
+      ? {}
+      : {
+          businessPathEvidence,
+          provenance: provenance || {
+            action: "audit",
+            actor: "visitor",
+            decision: "none",
+            diffSummary: "Snapshot of committed canvas",
+          },
+          inputSnapshot: canonicalInput,
+        }),
     issuedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * 独立复验导出的脱敏回执 JSON：重新执行当前审计引擎并比对 SHA-256、规则版本与业务路径结果。
+ */
+export async function verifyExportedReceipt(exportedReceipt) {
+  if (!exportedReceipt || typeof exportedReceipt !== "object" || !exportedReceipt.inputSnapshot) {
+    return { ok: false, reason: "Invalid receipt JSON: missing inputSnapshot." };
+  }
+  const snap = exportedReceipt.inputSnapshot;
+  const reconstructedGraph = {
+    nodes: (snap.nodes || []).map((n) => ({ ...n, label: n.id })),
+    edges: (snap.edges || []).map((e, idx) => ({ id: `rec_e_${idx}`, ...e })),
+    businessPaths: (snap.businessPathSpecs || []).map((bp) => ({ ...bp, name: bp.id })),
+  };
+  const freshAudit = auditArchitecture(reconstructedGraph);
+  const recomputed = await computeAuditReceipt(reconstructedGraph, freshAudit);
+  const hashMatched = recomputed.sha256 === exportedReceipt.sha256;
+  const expectedRulesVersion = exportedReceipt.rulesVersion || snap.rulesVersion || "unknown";
+  const actualRulesVersion = recomputed.rulesVersion;
+  const rulesVersionMatched = actualRulesVersion === expectedRulesVersion;
+  return {
+    ok: true,
+    hashMatched,
+    rulesVersionMatched,
+    expectedRulesVersion,
+    actualRulesVersion,
+    recomputedScore: freshAudit.score,
+    recomputedPaths: `${freshAudit.businessPaths.passed}/${freshAudit.businessPaths.total}`,
+    recomputedCritical: freshAudit.criticalCount,
+    expectedHash: exportedReceipt.sha256,
+    actualHash: recomputed.sha256,
+    note: !rulesVersionMatched
+      ? `Rules version changed (${expectedRulesVersion} -> ${actualRulesVersion}): recomputed under current rules.`
+      : hashMatched
+        ? `Recomputed under ${actualRulesVersion} with identical digest (determinism only; provenance fields are self-reported).`
+        : `Digest mismatch under ${actualRulesVersion}: snapshot differs from recorded receipt.`,
   };
 }
