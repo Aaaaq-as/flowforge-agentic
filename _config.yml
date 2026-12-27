@@ -1,0 +1,3 @@
+# Publish the nsdeploy discovery file, which Jekyll otherwise skips.
+include:
+  - .well-known
